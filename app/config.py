@@ -34,6 +34,15 @@ class Settings:
     status_interval_s: int = int(_env("REPL_STATUS_INTERVAL_S", "5"))
     reconnect_backoff_s: int = int(_env("REPL_RECONNECT_BACKOFF_S", "2"))
 
+    # ---- 源目录恢复 ----
+    # 恢复事务等待表锁的上限（毫秒）；超时整体回滚并提示重新预览。
+    restore_lock_timeout_ms: int = int(_env("RESTORE_LOCK_TIMEOUT_MS", "3000"))
+    # 测试钩子：在第 N 个恢复变更后注入失败，验证整组回滚。默认关闭。
+    test_restore_fail_after: int = int(_env("TEST_RESTORE_FAIL_AFTER", "0"))
+    # 测试钩子：捕获线程在每个提交落盘前等待若干毫秒，用于确定性观察
+    # “源库已恢复、历史尚未追平”的中间态。默认关闭。
+    capture_commit_delay_ms: int = int(_env("TEST_CAPTURE_COMMIT_DELAY_MS", "0"))
+
     # ---- 服务 ----
     host: str = _env("WEB_HOST", "0.0.0.0")
     port: int = int(_env("WEB_PORT", "8000"))

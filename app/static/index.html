@@ -38,6 +38,19 @@
   .tag.DELETE { color:var(--err); border-color:var(--err); }
   .tag.INSERT, .tag.BASELINE { color:var(--ok); border-color:var(--ok); }
   .tag.UPDATE { color:#0969da; border-color:#0969da; }
+  .status-grid { display:grid; grid-template-columns: 150px 1fr; gap:6px 12px; font-size:13px; margin-top:8px; }
+  .pill-source { background:#ddf4ff; color:#0969da; }
+  .pill-captured { background:#dafbe1; color:var(--ok); }
+  .pill-pending { background:#fff8c5; color:var(--warn); }
+  .diff-block { margin-top:10px; }
+  .diff-block h3 { font-size:13px; margin:10px 0 6px; }
+  td.changed { background:#fff8c5; }
+  .restore-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .restore-bar select { width:auto; min-width:280px; }
+  .banner { border:1px solid var(--bd); border-radius:6px; padding:8px 10px; margin-top:8px; font-size:13px; }
+  .banner.warn { background:#fff8c5; border-color:#d4a72c; }
+  .banner.err { background:#ffebe9; border-color:var(--err); }
+  .banner.ok { background:#dafbe1; border-color:var(--ok); }
 </style>
 </head>
 <body>
@@ -74,21 +87,44 @@
   </section>
 
   <section class="card full">
-    <h2>④ 单编号完整历史（含删除/重用）</h2>
+    <h2>④ 恢复源目录到已捕获提交点</h2>
+    <div class="restore-bar">
+      <select id="restore-point"><option value="">（先在下方加载提交点）</option></select>
+      <button onclick="previewRestore()">预览差异</button>
+      <button class="primary" id="restore-confirm" onclick="confirmRestore()" disabled>确认恢复</button>
+    </div>
+    <div class="muted" style="margin-top:6px;">
+      预览只读；确认时若源目录已被普通 SQL 或其他网页操作改变，整次拒绝并提示重新预览。
+      恢复在一个源事务内完成，失败整体回滚，成功则作为新提交点进入历史。
+    </div>
+    <div id="restore-msg"></div>
+    <div id="restore-preview"></div>
+    <div id="restore-status"></div>
+  </section>
+
+  <section class="card full">
+    <h2>⑤ 单编号完整历史（含删除/重用）</h2>
     <div style="display:flex; gap:8px; max-width:420px;">
       <input id="hist-no" type="number" min="1" placeholder="制品编号，如 1001">
       <button onclick="loadHistory()">查询</button>
     </div>
     <div id="hist-wrap" style="margin-top:10px;"></div>
   </section>
+
+  <section class="card full">
+    <h2>⑥ 恢复审计账本（含被拒绝的尝试）</h2>
+    <div id="restore-ledger"><div class="muted">加载中…</div></div>
+  </section>
 </main>
 
 <script>
 const SHA = '0'.repeat(64);
 let pointsCache = [];
+let restorePreview = null;
 
 function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function setMsg(id, text, cls=''){ const el=document.getElementById(id); el.textContent=text; el.className='msg '+cls; }
+function banner(text, cls=''){ return `<div class="banner ${cls}">${esc(text)}</div>`; }
 
 async function getJSON(url, opts){
   const r = await fetch(url, opts);
@@ -168,6 +204,12 @@ async function refreshPoints(){
   try {
     const r = await getJSON('/api/points');
     pointsCache = r.points;
+    const sel = document.getElementById('restore-point');
+    const prev = sel.value;
+    sel.innerHTML = r.points.slice().reverse().map(p =>
+      `<option value="${esc(p.lsn)}">${esc(p.kind)} · ${esc(p.lsn)}${p.xid ? ' · xid '+p.xid : ''} · ${esc(p.commit_ts ?? '')}</option>`
+    ).join('') || '<option value="">暂无提交点</option>';
+    if (prev && r.points.some(p => p.lsn === prev)) sel.value = prev;
     if (!r.points.length) { tb.innerHTML='<tr><td colspan="5" class="muted">暂无提交点</td></tr>'; return; }
     tb.innerHTML = r.points.map(p => `
       <tr class="point-row" onclick="viewDirectory('${esc(p.lsn)}')">
@@ -194,6 +236,157 @@ async function viewDirectory(lsn){
       || '<tr><td colspan="5" class="muted">该时刻目录为空</td></tr>'}</tbody></table>`;
 }
 
+// ---------------------------------------------------------------- 恢复
+async function previewRestore(){
+  const point = document.getElementById('restore-point').value;
+  if (!point) return setMsg('restore-msg','请先选择目标提交点','err');
+  const btn = document.getElementById('restore-confirm');
+  btn.disabled = true;
+  restorePreview = null;
+  document.getElementById('restore-status').innerHTML = '';
+  setMsg('restore-msg','正在生成差异预览…');
+  try {
+    const r = await getJSON('/api/restore/preview', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({point})
+    });
+    restorePreview = r;
+    renderPreview(r);
+    if (r.summary.has_changes) {
+      btn.disabled = false;
+      setMsg('restore-msg','预览完成：请核对差异后再确认。确认时会重新核对源目录，若已变化将整次拒绝。','ok');
+    } else {
+      setMsg('restore-msg','预览完成：源目录已与目标提交点一致，无需恢复。','ok');
+    }
+  } catch(e){
+    document.getElementById('restore-preview').innerHTML = '';
+    setMsg('restore-msg','预览失败：'+e.message,'err');
+  }
+}
+
+function rowCells(a){
+  return `<td>${a.artifact_no}</td><td>${esc(a.service_name)}</td>
+    <td>${esc(a.version)}</td><td><code>${esc(a.sha256)}</code></td>`;
+}
+
+function renderPreview(r){
+  const d = r.diff;
+  const noRows = (label, cols) => `<tr><td colspan="${cols}" class="muted">无${label}</td></tr>`;
+  const ins = d.insert.map(a=>`<tr>${rowCells(a)}</tr>`).join('') || noRows('新增', 4);
+  const del = d.delete.map(a=>`<tr>${rowCells(a)}</tr>`).join('') || noRows('删除', 4);
+  const upd = d.update.map(u=>{
+    const changed = new Set(u.changed_fields);
+    const cell = (f, v) => `<td class="${changed.has(f) ? 'changed' : ''}">${
+      f === 'sha256' ? `<code>${esc(v)}</code>` : esc(v)}</td>`;
+    const detail = u.changed_fields.map(f =>
+      `<div><code>${esc(f)}</code>：<span class="muted">${esc(u.before[f])}</span> → <b>${esc(u.after[f])}</b></div>`
+    ).join('');
+    return `<tr><td>${u.artifact_no}</td>${cell('service_name', u.after.service_name)}
+      ${cell('version', u.after.version)}${cell('sha256', u.after.sha256)}
+      <td>${detail}</td></tr>`;
+  }).join('') || noRows('修改', 5);
+  document.getElementById('restore-preview').innerHTML = `
+    <div class="diff-block">
+      <div><b>目标提交点</b> <code>${esc(r.point)}</code>
+        （目标 ${r.target_rows} 行 / 当前源 ${r.current_rows} 行）</div>
+      <div class="muted">预览令牌 ${esc(r.preview_token.slice(0,16))}… 有效 ${r.expires_in_s} 秒</div>
+    </div>
+    <div class="diff-block"><h3>将新增（目标有、源没有）：${d.insert.length}</h3>
+      <table><thead><tr><th>编号</th><th>服务名</th><th>版本</th><th>SHA-256</th></tr></thead><tbody>${ins}</tbody></table></div>
+    <div class="diff-block"><h3>将修改（改回目标值）：${d.update.length}</h3>
+      <table><thead><tr><th>编号</th><th>服务名</th><th>版本</th><th>SHA-256</th><th>变化（当前 → 目标）</th></tr></thead><tbody>${upd}</tbody></table></div>
+    <div class="diff-block"><h3>将删除（源有、目标没有）：${d.delete.length}</h3>
+      <table><thead><tr><th>编号</th><th>服务名</th><th>版本</th><th>SHA-256</th></tr></thead><tbody>${del}</tbody></table></div>
+    ${banner(r.note, 'warn')}`;
+}
+
+async function confirmRestore(){
+  if (!restorePreview) return setMsg('restore-msg','请先预览','err');
+  const p = restorePreview;
+  const btn = document.getElementById('restore-confirm');
+  btn.disabled = true;
+  setMsg('restore-msg','正在提交恢复事务…');
+  try {
+    const r = await getJSON('/api/restore/confirm', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        point: p.point,
+        preview_token: p.preview_token,
+        expected_source_state: p.source_state,
+        expected_target_fingerprint: p.target_fingerprint
+      })
+    });
+    setMsg('restore-msg','源库恢复事务已提交：新增 '+r.inserted+' / 修改 '+r.updated+' / 删除 '+r.deleted,'ok');
+    restorePreview = null;
+    renderRestoreStatus(r);
+    refreshPoints(); refreshRestoreLedger();
+  } catch(e){
+    const code = e.body?.detail?.code;
+    if (code && code !== 'no_changes') {
+      restorePreview = null;
+      document.getElementById('restore-preview').innerHTML = '';
+    }
+    setMsg('restore-msg',
+      (code === 'preview_stale' || code === 'source_busy')
+        ? '恢复被整次拒绝：'+e.message+'（未覆盖任何新变更，请重新预览）'
+        : '恢复失败：'+e.message, 'err');
+  }
+}
+
+function renderRestoreStatus(r){
+  const src = r.source || {};
+  const hist = r.history || {};
+  const capBadge = hist.state === 'captured'
+    ? '<span class="badge pill-captured">历史已捕获</span>'
+    : '<span class="badge pill-pending">历史待追平</span>';
+  const pt = hist.point;
+  document.getElementById('restore-status').innerHTML = `
+    <div class="status-grid">
+      <div>恢复源事务 xid</div><div><code>${r.restore_xid}</code></div>
+      <div>当前源目录</div><div><span class="badge pill-source">已恢复</span>
+        ${src.rows ?? '-'} 行 · 与目标${src.matches_target === false ? '不一致' : '一致'}</div>
+      <div>历史状态</div><div>${capBadge}
+        ${pt ? `<code>${esc(pt.lsn)}</code>（xid ${pt.xid}，${pt.change_count} 行变更）`
+             : (hist.message || hist.hint || '捕获线程尚未消费该事务')}</div>
+    </div>
+    ${pt ? banner('恢复已作为新提交点进入历史；旧提交点与删除后重用编号的记录仍可查。','ok')
+         : banner('源库已恢复，但捕获尚未消费到该事务：历史稍后自动追平，当前不代表历史已更新。需继续核对可点“刷新恢复状态”。','warn')}
+    <div style="margin-top:8px;"><button onclick="refreshRestoreStatus(${r.restore_xid})">刷新恢复状态</button></div>`;
+}
+
+async function refreshRestoreStatus(xid){
+  try {
+    const s = await getJSON('/api/restore/status?xid='+xid);
+    renderRestoreStatus({
+      restore_xid: xid,
+      source: {rows: s.source.rows, matches_target: s.source.matches_restore_result},
+      history: s.history
+    });
+    if (s.history.state === 'captured') { refreshPoints(); refreshRestoreLedger(); }
+  } catch(e){ setMsg('restore-msg','刷新状态失败：'+e.message,'err'); }
+}
+
+async function refreshRestoreLedger(){
+  const wrap = document.getElementById('restore-ledger');
+  try {
+    const r = await getJSON('/api/restores');
+    if (!r.restores.length) { wrap.innerHTML='<div class="muted">暂无恢复记录</div>'; return; }
+    wrap.innerHTML = `<table><thead><tr><th>#</th><th>结果</th><th>目标提交点</th><th>恢复事务 xid</th>
+      <th>新增/修改/删除</th><th>说明</th><th>时间</th></tr></thead><tbody>
+      ${r.restores.map(x=>`<tr>
+        <td>${x.id}</td>
+        <td>${x.status === 'CONFIRMED'
+          ? '<span class="badge pill-captured">已提交</span>'
+          : '<span class="badge pill-pending">已拒绝</span>'}</td>
+        <td><code>${esc(x.point)}</code></td>
+        <td>${x.xid ?? '—'}</td>
+        <td>${x.status==='CONFIRMED' ? `${x.inserted} / ${x.updated} / ${x.deleted}` : '—'}</td>
+        <td class="muted">${esc(x.message ?? x.conflict_code ?? '')}</td>
+        <td class="muted">${esc(x.completed_at)}</td></tr>`).join('')}
+      </tbody></table>`;
+  } catch(e){ wrap.innerHTML='<div class="msg err">'+esc(e.message)+'</div>'; }
+}
+
 // ---------------------------------------------------------------- 单编号历史
 async function loadHistory(){
   const no = Number(document.getElementById('hist-no').value);
@@ -213,7 +406,7 @@ async function loadHistory(){
 }
 
 addOp('insert');
-refreshProgress(); refreshPoints();
+refreshProgress(); refreshPoints(); refreshRestoreLedger();
 setInterval(refreshProgress, 3000);
 setInterval(refreshPoints, 5000);
 </script>

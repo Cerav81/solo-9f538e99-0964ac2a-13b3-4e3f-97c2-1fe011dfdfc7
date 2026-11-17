@@ -24,6 +24,14 @@ ok()   { echo "PASS: $1"; PASS=$((PASS+1)); }
 bad()  { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
 check(){ if [ "$1" = "$2" ]; then ok "$3"; else bad "$3 (got '$1' want '$2')"; fi; }
 api()  { curl -s -m 10 "http://127.0.0.1:$APPPORT$1"; }
+post() { # post <path> <json>
+  curl -s -m 20 -X POST "http://127.0.0.1:$APPPORT$1" \
+    -H 'Content-Type: application/json' -d "$2"
+}
+post_code() { # post_code <path> <json> -> http code, body in /tmp/post-body.json
+  curl -s -m 20 -o /tmp/post-body.json -w '%{http_code}' -X POST \
+    "http://127.0.0.1:$APPPORT$1" -H 'Content-Type: application/json' -d "$2"
+}
 wait_phase(){ # wait_phase <expected> <timeout_s>
   local want=$1 deadline=$((SECONDS+$2))
   while [ "$SECONDS" -lt "$deadline" ]; do
@@ -42,6 +50,21 @@ start_app(){ # start_app <sqlite_dir> [init_sleep_ms]
   mkdir -p "$dir"
   PG_DSN="$DSN" SQLITE_PATH="$dir/history.db" CAPTURE_INIT_SLEEP_MS="$sleep_ms" \
     setsid nohup python3 -m uvicorn app.main:app --host 127.0.0.1 \
+    --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
+  local new_pid=$!
+  echo "$new_pid" > /tmp/selftest-app.pid
+  _wait_app_ready "$new_pid"
+}
+start_app_env(){ # start_app_env <sqlite_dir> <ENV=VAL>...
+  local dir=$1; shift
+  stop_app
+  for _ in $(seq 1 20); do
+    curl -s -m 1 "http://127.0.0.1:$APPPORT/api/progress" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+  mkdir -p "$dir"
+  setsid nohup env PG_DSN="$DSN" SQLITE_PATH="$dir/history.db" "$@" \
+    python3 -m uvicorn app.main:app --host 127.0.0.1 \
     --port "$APPPORT" > /tmp/selftest-app.log 2>&1 < /dev/null &
   local new_pid=$!
   echo "$new_pid" > /tmp/selftest-app.pid
@@ -273,6 +296,267 @@ check "$(api /api/history/1001 | jq '[.history[]|select(.version=="9.9.9")]|leng
 echo "=== 7. 两侧持久化 ==="
 [ -f "$SQLDIR/history.db" ] && ok "SQLite 历史库落盘: $SQLDIR/history.db" || bad "SQLite 未落盘"
 [ -d "$PGDATA/pg_wal" ] && ok "PostgreSQL 数据目录持久化: $PGDATA" || bad "PG 数据目录缺失"
+
+# ------------------------------------------------------------- 8. 源目录恢复到已捕获提交点
+echo "=== 8. 恢复源目录到选定提交点：差异 / 并发拒绝 / 事务回滚 ==="
+psqlq(){ psql -h "$PGSOCK" -p "$PGPORT" -U postgres -tAc "$1"; }
+
+# 记录当前最新提交点作为恢复目标，然后把源目录改得面目全非
+target_lsn=$(api /api/points | jq -r '.points[-1].lsn')
+target_dir=$(api "/api/directory?point=$target_lsn" | jq -c '.artifacts')
+target_count=$(jq 'length' <<< "$target_dir")
+old1001=$(jq -r '.[]|select(.artifact_no==1001)|.version' <<< "$target_dir")
+psqlq "insert into artifacts values (5005,'extra-svc','5.5.5','$SHA64')" >/dev/null
+psqlq "delete from artifacts where artifact_no=3001" >/dev/null
+psqlq "update artifacts set version='0.0.0-broken' where artifact_no=1001" >/dev/null
+psqlq "insert into artifacts values (5006,'will-be-deleted','1','$SHA64')" >/dev/null
+psqlq "delete from artifacts where artifact_no=5006" >/dev/null  # 净零变化：内容未见，序号已前进
+sleep 2
+
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+check "$(jq -r '.summary.insert' <<< "$pv")" "1" "预览：将新增 1 行（目标有、源已删）"
+check "$(jq -r '.summary.update' <<< "$pv")" "1" "预览：将修改 1 行（版本被改坏）"
+check "$(jq -r '.summary.delete' <<< "$pv")" "1" "预览：将删除 1 行（源多出新行）"
+check "$(jq -r '.diff.insert[0].artifact_no' <<< "$pv")" "3001" "预览新增行编号正确"
+check "$(jq -r '.diff.update[0].changed_fields|join(",")' <<< "$pv")" "version" "预览标出被改列"
+
+# 8.1 普通 SQL 在预览后改动源目录：确认必须整次拒绝，且不覆盖新改动
+psqlq "update artifacts set version='7.7.7' where artifact_no=1003" >/dev/null
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv")
+tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "409" "预览后普通 SQL 改动源目录，确认返回 409"
+check "$(jq -r '.detail.code' /tmp/post-body.json)" "preview_stale" "拒绝码为 preview_stale"
+check "$(psqlq "select version from artifacts where artifact_no=1003")" "7.7.7" \
+      "被拒绝的恢复未覆盖并发 SQL 的新改动"
+check "$(psqlq "select count(*) from artifacts where artifact_no=5005")" "1" \
+      "被拒绝的恢复未删除并发期间的新行"
+# 同一条被拒绝的恢复在审计账本留痕
+check "$(api '/api/restores?limit=5' | jq -r '[.restores[]|select(.status=="REJECTED")]|length >= 1')" \
+      "true" "被拒绝的恢复写入审计账本"
+
+# 8.2 网页操作在预览后改动源目录：同样整次拒绝
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+post /api/source/operations \
+  "{\"operations\":[{\"op\":\"insert\",\"artifact_no\":5007,\"service_name\":\"web\",\"version\":\"1\",\"sha256\":\"$SHA64\"}]}" >/dev/null
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "409" "预览后网页操作改动源目录，确认返回 409"
+check "$(psqlq "select count(*) from artifacts where artifact_no=5007")" "1" \
+      "被拒绝的恢复未覆盖网页操作的新行"
+sleep 2
+
+# 8.3 令牌/参数缺失或被篡改一律拒绝
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$(printf '0%.0s' {1..64})\",\"expected_target_fingerprint\":\"$(jq -r .target_fingerprint <<< "$pv")\"}")
+check "$code" "409" "篡改源状态指纹被拒绝"
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$(printf 'f%.0s' {1..64})\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$(jq -r .target_fingerprint <<< "$pv")\"}")
+check "$code" "409" "伪造预览令牌被拒绝"
+code=$(post_code /api/restore/preview '{"point":"0/DEADBEEF"}')
+check "$code" "404" "非已捕获提交点被拒绝"
+code=$(post_code /api/restore/preview '{"point":"not-a-lsn"}')
+check "$code" "400" "非法 LSN 被拒绝"
+
+# 8.4 注入失败：恢复事务整组回滚，源库无任何部分恢复
+stop_app; sleep 1
+start_app_env "$SQLDIR" TEST_RESTORE_FAIL_AFTER=1
+wait_phase STREAMING 15 || bad "注入失败场景启动超时"
+before_sig=$(psqlq "select md5(string_agg(artifact_no::text||':'||service_name||':'||version||':'||sha256, ',' order by artifact_no)) from artifacts")
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "500" "注入失败返回 500"
+after_sig=$(psqlq "select md5(string_agg(artifact_no::text||':'||service_name||':'||version||':'||sha256, ',' order by artifact_no)) from artifacts")
+check "$after_sig" "$before_sig" "注入失败后源目录逐字节不变（整组回滚，无部分恢复）"
+check "$(psqlq "select count(*) from artifacts where artifact_no=3001")" "0" \
+      "回滚后注入前已执行的删除也被撤销"
+check "$(sleep 2; api /api/points | jq -r --arg t "$target_lsn" '[.points[]|select(.lsn==$t)]|length')" \
+      "1" "回滚未产生新的历史提交点"
+
+# 8.5 正常恢复：一个源事务恢复整张目录，作为新提交点进入历史
+stop_app; sleep 1
+start_app_env "$SQLDIR" TEST_CAPTURE_COMMIT_DELAY_MS=4000
+wait_phase STREAMING 15 || bad "正常恢复场景启动超时"
+# 先等捕获排空（任何在途提交都要经过 4s 延迟），保证 pending 断言可确定观察
+prev=""; stable=0
+for _ in $(seq 1 40); do
+  cur=$(api /api/progress | jq -r .last_commit_lsn)
+  if [ "$cur" = "$prev" ]; then stable=$((stable+1)); else stable=0; fi
+  [ "$stable" -ge 6 ] && break
+  prev=$cur; sleep 1
+done
+pre_confirm_lsn=$(api /api/points | jq -r '.points[-1].lsn')
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+confirm=$(post /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$(jq -r .status <<< "$confirm")" "committed" "恢复事务提交成功"
+restore_xid=$(jq -r .restore_xid <<< "$confirm")
+check "$(jq -r '.source.matches_target' <<< "$confirm")" "true" "恢复后源目录与目标指纹一致"
+check "$(jq -r '.history.state' <<< "$confirm")" "pending" \
+      "捕获未追平时，响应明确为 pending 而非声称历史已更新"
+cur1001=$(psqlq "select version from artifacts where artifact_no=1001")
+check "$cur1001" "$old1001" "源目录 1001 已恢复为目标值"
+check "$(psqlq "select count(*) from artifacts")" "$target_count" "源目录行数与目标一致"
+check "$(psqlq "select count(*) from artifacts where artifact_no in (5005,5007)")" "0" \
+      "恢复删除了目标点之后新增的行"
+check "$(psqlq "select count(*) from artifacts where artifact_no=3001")" "1" \
+      "恢复补回了目标点之后被删除的行"
+# pending 期间历史尚未更新：恢复事务还不在提交点列表里
+check "$(api /api/points | jq -r '.points[-1].lsn')" "$pre_confirm_lsn" \
+      "捕获未追平时历史最后提交点未提前变化"
+check "$(api /api/points | jq -r '[.points[]|select(.xid=='"$restore_xid"')]|length')" "0" \
+      "捕获未追平时恢复事务尚不可查"
+# 等捕获追平，恢复作为新事务出现在历史中
+for _ in $(seq 1 30); do
+  st=$(api "/api/restore/status?xid=$restore_xid" | jq -r .history.state)
+  [ "$st" = "captured" ] && break
+  sleep 1
+done
+check "$st" "captured" "捕获追平后恢复事务被历史记录"
+new_lsn=$(api "/api/restore/status?xid=$restore_xid" | jq -r '.history.point.lsn')
+[ "$new_lsn" != "$target_lsn" ] && ok "恢复产生了新的历史提交点: $new_lsn" || bad "恢复未产生新提交点"
+# 只比较四列内容；change_type 是该行在各自提交点里的来源标注，不参与比较
+four_cols='.artifacts|map({artifact_no,service_name,version,sha256})'
+check "$(api "/api/directory?point=$new_lsn" | jq -c "$four_cols")" \
+      "$(jq -c '[.[]|{artifact_no,service_name,version,sha256}]' <<< "$target_dir")" \
+      "新提交点的整目录四列与目标提交点完全一致"
+check "$(api /api/points | jq -r --arg t "$target_lsn" '[.points[]|select(.lsn==$t)]|length')" \
+      "1" "恢复后旧提交点仍然可查"
+check "$(api "/api/history/1002" | jq -r '[.history[].change_type]|join(",")')" \
+      "BASELINE,DELETE,INSERT" "恢复后删除后重用编号的旧历史仍完整"
+check "$(api '/api/restores?limit=10' | jq -r '[.restores[]|select(.status=="CONFIRMED" and .xid=='"$restore_xid"')]|length')" \
+      "1" "恢复写入审计账本并关联源事务 xid"
+
+# 8.6 两阶段写入的历史一致性：恢复事务与普通事务一样可回看
+check "$(api "/api/history/5005" | jq -r '[.history[]|select(.change_type=="DELETE")]|length')" \
+      "1" "恢复删除的新行在单编号历史中留有 DELETE"
+
+# 8.7 双向恢复：回到 1002 被删除但尚未重用的旧点，再恢复回后续点，
+#     验证“删除后重用编号”的完整链在两轮恢复后仍逐条保留
+stop_app; sleep 1
+start_app_env "$SQLDIR"
+wait_phase STREAMING 15 || bad "双向恢复场景启动超时"
+del_point=$(api /api/points | jq -r '[.points[]|select(.kind=="TXN" and .change_count==3)][0].lsn')
+[ -n "$del_point" ] && [ "$del_point" != "null" ] && ok "找到 1002 被删除的提交点: $del_point" \
+  || bad "未找到 1002 删除提交点"
+check "$(api "/api/directory?point=$del_point" | jq '[.artifacts[]|select(.artifact_no==1002)]|length')" \
+      "0" "该旧提交点中 1002 不存在"
+# 向后恢复
+pv=$(post /api/restore/preview "{\"point\":\"$del_point\"}")
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$del_point\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "200" "恢复到旧提交点成功"
+check "$(psqlq 'select count(*) from artifacts where artifact_no=1002')" "0" \
+      "恢复到旧点后 1002 被删除"
+# 再向前恢复回原目标点
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+check "$(jq -r '.summary.insert' <<< "$pv")" "1" "向前恢复预览：1002 将按重用后的值补回"
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "200" "向前恢复回目标点成功"
+check "$(psqlq "select service_name||'/'||version from artifacts where artifact_no=1002")" \
+      "reborn/2" "1002 恢复为重用后的值"
+for _ in $(seq 1 30); do
+  chain=$(api /api/history/1002 | jq -r '[.history[].change_type]|join(",")')
+  case "$chain" in *INSERT*DELETE*INSERT*) break ;; esac
+  sleep 1
+done
+case "$chain" in
+  BASELINE*DELETE*INSERT*DELETE*INSERT*)
+    ok "两轮恢复后 1002 完整历史链保留: $chain" ;;
+  *) bad "重用编号历史链在两轮恢复后不完整: $chain" ;;
+esac
+check "$(api "/api/directory?point=$del_point" | jq '[.artifacts[]|select(.artifact_no==1002)]|length')" \
+      "0" "两轮恢复后旧提交点仍按当时事实展示（1002 不存在）"
+check "$(api "/api/directory?point=$new_lsn" | jq '[.artifacts[]|select(.artifact_no==1002)]|length')" \
+      "1" "第一轮恢复产生的新提交点仍可查"
+
+# 8.8 恢复取不到表锁时快速失败：409 source_busy，整次拒绝，无部分恢复
+stop_app; sleep 1
+start_app_env "$SQLDIR" RESTORE_LOCK_TIMEOUT_MS=800
+wait_phase STREAMING 15 || bad "锁争用场景启动超时"
+psqlq "delete from artifacts where artifact_no=1002" >/dev/null
+sleep 2
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+check "$(jq -r '.summary.insert' <<< "$pv")" "1" "锁争用场景预览：1002 将被补回"
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+# 另一个会话持有 ROW EXCLUSIVE（写锁）6 秒，恢复的锁等待上限 0.8 秒
+setsid nohup psql -h "$PGSOCK" -p "$PGPORT" -U postgres \
+  -c "begin; lock table artifacts in row exclusive mode; select pg_sleep(6); commit;" \
+  >/tmp/selftest-lockholder.log 2>&1 < /dev/null &
+sleep 1.5
+start_ns=$(date +%s)
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+elapsed=$(( $(date +%s) - start_ns ))
+check "$code" "409" "并发写锁下恢复快速失败返回 409"
+check "$(jq -r '.detail.code' /tmp/post-body.json)" "source_busy" "拒绝码为 source_busy"
+[ "$elapsed" -le 3 ] && ok "锁等待按 RESTORE_LOCK_TIMEOUT_MS 快速超时（${elapsed}s）" \
+                     || bad "锁等待未按超时快速失败（${elapsed}s）"
+check "$(psqlq 'select count(*) from artifacts where artifact_no=1002')" "0" \
+      "锁争用失败后源库无部分恢复"
+check "$(api /api/points | jq -r --arg t "$target_lsn" '[.points[]|select(.lsn==$t)]|length')" \
+      "1" "锁争用失败未产生历史提交点"
+# 等外部锁释放后，重新预览确认可以成功
+wait "$(jobs -p | tail -1)" 2>/dev/null || sleep 6
+pv=$(post /api/restore/preview "{\"point\":\"$target_lsn\"}")
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$target_lsn\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "200" "锁释放后重新预览并确认成功"
+check "$(psqlq "select count(*) from artifacts where artifact_no=1002")" "1" "重试恢复补回 1002"
+for _ in $(seq 1 20); do
+  [ "$(api /api/progress | jq -r .last_commit_lsn)" != "$target_lsn" ] && break
+  sleep 1
+done
+sleep 2
+
+# 8.9 恢复到空目录后重启：幂等建表脚本不得凭空重播示例数据
+stop_app; sleep 1
+# 用一条源事务清空目录，验证应用重启重放建表脚本时不会“空表即播种”
+psqlq "delete from artifacts" >/dev/null
+sleep 2
+check "$(psqlq 'select count(*) from artifacts')" "0" "源目录可被清空（恢复空目录的前提）"
+stop_app; sleep 1
+start_app_env "$SQLDIR"
+wait_phase STREAMING 15 || bad "空目录重启场景启动超时"
+check "$(psqlq 'select count(*) from artifacts')" "0" \
+      "应用重启重放建表脚本时不会重新播种示例数据（空目录保持为空）"
+check "$(api /api/progress | jq -r .phase)" "STREAMING" "空目录下捕获仍正常"
+
+# 8.10 恢复到“空目录”提交点：目标为空时也整组一致
+empty_point=$(api /api/points | jq -r '.points[-1].lsn')
+check "$(api "/api/directory?point=$empty_point" | jq '.artifacts|length')" "0" \
+      "已捕获一个目录为空的提交点"
+psqlq "insert into artifacts values (6001,'after-empty','1','$SHA64')" >/dev/null
+psqlq "insert into artifacts values (6002,'after-empty-2','2','$SHA64')" >/dev/null
+sleep 2
+pv=$(post /api/restore/preview "{\"point\":\"$empty_point\"}")
+check "$(jq -r '.summary.delete' <<< "$pv")" "2" "预览：空目标将删除源中全部 2 行"
+check "$(jq -r '.summary.insert' <<< "$pv")" "0" "预览：空目标无新增"
+tok=$(jq -r .preview_token <<< "$pv"); ss=$(jq -r .source_state <<< "$pv"); tf=$(jq -r .target_fingerprint <<< "$pv")
+code=$(post_code /api/restore/confirm \
+  "{\"point\":\"$empty_point\",\"preview_token\":\"$tok\",\"expected_source_state\":\"$ss\",\"expected_target_fingerprint\":\"$tf\"}")
+check "$code" "200" "恢复到空目录成功"
+check "$(psqlq 'select count(*) from artifacts')" "0" "恢复后源目录为空"
+for _ in $(seq 1 20); do
+  [ "$(api /api/points | jq -r '.points[-1].lsn')" != "$empty_point" ] && break
+  sleep 1
+done
+empty_restore_lsn=$(api /api/points | jq -r '.points[-1].lsn')
+check "$(api "/api/directory?point=$empty_restore_lsn" | jq '.artifacts|length')" "0" \
+      "恢复为空目录后的新提交点目录为空"
+check "$(api /api/history/6001 | jq -r '[.history[]|select(.change_type=="DELETE")]|length')" \
+      "1" "恢复删除的 6001 在历史中留有记录"
 
 echo
 echo "================ 自测结果: $PASS passed / $FAIL failed ================"

@@ -246,6 +246,9 @@ class CaptureWorker:
             commit_ts = raw_commit_msg.split(marker, 1)[1].rstrip(")")
 
         lsn_text = f"{commit_lsn >> 32:X}/{commit_lsn & 0xFFFFFFFF:08X}"
+        # 测试钩子：在落盘前拉长窗口，确定性观察“源库已恢复、历史未追平”
+        if self._settings.capture_commit_delay_ms:
+            self._stop.wait(self._settings.capture_commit_delay_ms / 1000.0)
         written = self._store.persist_transaction(
             xid, lsn_text, commit_ts, changes
         )

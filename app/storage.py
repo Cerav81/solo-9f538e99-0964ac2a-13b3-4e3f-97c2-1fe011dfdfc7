@@ -42,6 +42,29 @@ CREATE TABLE IF NOT EXISTS artifact_history (
 
 CREATE INDEX IF NOT EXISTS idx_hist_artifact ON artifact_history(artifact_no, id);
 CREATE INDEX IF NOT EXISTS idx_hist_lsn ON artifact_history(commit_lsn_num);
+
+-- 恢复操作审计账本：预览/确认/拒绝都留痕，便于值班回溯。
+-- 恢复本身不直接写历史表，它作为源库上的普通事务由逻辑复制捕获；
+-- 这里只记录恢复请求的元数据与源事务 xid，历史仍是捕获的真实来源。
+CREATE TABLE IF NOT EXISTS restore_ledger (
+    id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+    point                    TEXT NOT NULL,
+    point_lsn_num            INTEGER NOT NULL,
+    target_fingerprint       TEXT NOT NULL,
+    preview_source_fingerprint TEXT NOT NULL,
+    result_fingerprint       TEXT,
+    xid                      INTEGER,
+    inserted                 INTEGER NOT NULL DEFAULT 0,
+    updated                  INTEGER NOT NULL DEFAULT 0,
+    deleted                  INTEGER NOT NULL DEFAULT 0,
+    status                   TEXT NOT NULL,   -- CONFIRMED / REJECTED
+    conflict_code            TEXT,
+    message                  TEXT,
+    created_at               TEXT NOT NULL,
+    completed_at             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_restore_created ON restore_ledger(id DESC);
 """
 
 PHASE_INITIALIZING = "INITIALIZING"
@@ -311,6 +334,130 @@ class HistoryStore:
                 (artifact_no,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_point(self, lsn_num: int) -> dict[str, Any] | None:
+        """按数值 LSN 找已捕获提交点；不存在返回 None。"""
+        with self._lock:
+            baseline_lsn = self._get_state("baseline_lsn")
+            if baseline_lsn and lsn_to_num(baseline_lsn) == lsn_num:
+                count = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM artifact_history"
+                    " WHERE change_type='BASELINE'"
+                ).fetchone()["c"]
+                return {
+                    "kind": "BASELINE",
+                    "lsn": baseline_lsn,
+                    "lsn_num": lsn_num,
+                    "xid": None,
+                    "commit_ts": self._get_state("baseline_captured_at"),
+                    "change_count": count,
+                }
+            row = self._conn.execute(
+                """
+                SELECT xid, commit_lsn, commit_lsn_num, commit_ts,
+                       (SELECT COUNT(*) FROM artifact_history h
+                         WHERE h.xid = t.xid) AS change_count
+                FROM txns t WHERE commit_lsn_num = ?
+                """,
+                (lsn_num,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "kind": "TXN",
+                "lsn": row["commit_lsn"],
+                "lsn_num": row["commit_lsn_num"],
+                "xid": row["xid"],
+                "commit_ts": row["commit_ts"],
+                "change_count": row["change_count"],
+            }
+
+    def get_point_by_xid(self, xid: int) -> dict[str, Any] | None:
+        """恢复事务提交后，用它自己的 xid 找回被捕获的提交点。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT xid, commit_lsn, commit_lsn_num, commit_ts,
+                       (SELECT COUNT(*) FROM artifact_history h
+                         WHERE h.xid = t.xid) AS change_count
+                FROM txns t WHERE xid = ?
+                """,
+                (xid,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "kind": "TXN",
+                "lsn": row["commit_lsn"],
+                "lsn_num": row["commit_lsn_num"],
+                "xid": row["xid"],
+                "commit_ts": row["commit_ts"],
+                "change_count": row["change_count"],
+            }
+
+    # ---------------------------------------------------------- restore ledger
+    def record_restore(
+        self,
+        *,
+        point: str,
+        point_lsn_num: int,
+        target_fingerprint: str,
+        preview_source_fingerprint: str,
+        status: str,
+        inserted: int = 0,
+        updated: int = 0,
+        deleted: int = 0,
+        xid: int | None = None,
+        result_fingerprint: str | None = None,
+        conflict_code: str | None = None,
+        message: str | None = None,
+    ) -> int:
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO restore_ledger(
+                    point, point_lsn_num, target_fingerprint,
+                    preview_source_fingerprint, result_fingerprint, xid,
+                    inserted, updated, deleted, status, conflict_code, message,
+                    created_at, completed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    point, point_lsn_num, target_fingerprint,
+                    preview_source_fingerprint, result_fingerprint, xid,
+                    inserted, updated, deleted, status, conflict_code, message,
+                    now, now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_restores(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, point, point_lsn_num, target_fingerprint,
+                       preview_source_fingerprint, result_fingerprint, xid,
+                       inserted, updated, deleted, status, conflict_code,
+                       message, created_at, completed_at
+                FROM restore_ledger ORDER BY id DESC LIMIT ?
+                """,
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_restore_by_xid(self, xid: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, point, point_lsn_num, target_fingerprint,
+                       result_fingerprint, xid, status
+                FROM restore_ledger WHERE xid=? AND status='CONFIRMED'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (xid,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_progress(self) -> dict[str, Any]:
         with self._lock:
